@@ -43,6 +43,7 @@ constexpr double kPollS = 0.10;           // a reading every 100 ms (an unchange
 constexpr double kBlockedPollS = 0.20;
 constexpr double kMaskMaxSkipS = 2.5;      // K3: at most this long on the mask's word (G-RATE ≤ 0.5/s)
 constexpr double kStaleJobS = 2.0;        // a line whose source left this long ago is not translated any more
+constexpr double kDefaultMinShowMs = 600; // "En kısa gösterim" until the player picks one (styleLocked)
 constexpr double kCacheTtlS = 900;        // unapproved translations are reused this long in a session
 constexpr double kPoolSyncS = 180;        // local pool vs server while reading
 constexpr int64_t kPoolsAutoS = 6 * 3600; // game pools: an automatic check at most this often (settings poolsCheckedAt)
@@ -85,6 +86,16 @@ bool flag(const json& j, const char* key)
     const auto it = j.find(key);
     return it != j.end() && ((it->is_boolean() && it->get<bool>()) || (it->is_number() && it->get<double>() != 0));
 }
+
+// A line in the log: quoted, at most `max` characters
+std::string clip(const std::string& s, size_t max = 120)
+{
+    std::u32string u = text::fromUtf8(s);
+    if (u.size() > max) u = u.substr(0, max) + U"…";
+    return "\"" + text::toUtf8(u) + "\"";
+}
+
+std::string msText(double v) { return std::to_string(static_cast<int64_t>(std::nearbyint(v))) + " ms"; }
 
 bool validToken(const std::string& t)
 {
@@ -303,6 +314,23 @@ Engine::Engine(makine::plugin::Host host, EngineInit init)
 
 void Engine::launch()
 {
+    bool logOpen = false;
+    {
+        std::lock_guard lock(m_logMutex);
+        logOpen = m_logFile.open(m_init.dataDir + L"\\logs");
+    }
+    {
+        const json& sys = systemInfo();
+        std::string mode;
+        {
+            std::lock_guard lock(m_mutex);
+            mode = m_mode;
+        }
+        logLine(MAKINE_LOG_INFO, "════ Makine Live " + m_init.version + " açıldı · Makine " + m_init.launcherVersion + " · "
+                                     + sys.value("os", std::string("?")) + " · " + sys.value("cpu", std::string("?"))
+                                     + " · ekran " + sys.value("screen", std::string("?")) + " · mod " + mode);
+    }
+    if (!logOpen) logLine(MAKINE_LOG_WARN, "Günlük dosyası açılamadı; kayıt yalnız bellekte tutuluyor");
     m_captureThread = std::thread([self = shared_from_this()] { self->runCapture(); });
     for (int i = 0; i < 2; ++i) m_netThreads.emplace_back([self = shared_from_this()] { self->runNet(); });
     startOutputs();
@@ -396,7 +424,7 @@ json Engine::stateLocked() const
         {"counters", countersLocked()},
         {"server", {{"maintenance", m_maintenance}, {"message", m_serverMessage}}},
         {"notice", m_notice},
-        {"style", m_style},
+        {"style", styleLocked()},
         {"autoStart", m_autoStart},
         {"usageReport", m_usageReport},
         {"consoleConsent", m_consoleConsent},
@@ -647,7 +675,7 @@ void Engine::maybeAutoStart()
 
 // ── usage report (net/telemetry.py) ─────────────────────────────────────────
 
-json Engine::beatPayloadLocked(bool bye)
+const json& Engine::systemInfo()
 {
     static const json system = [] {
         json info = json::object();
@@ -673,6 +701,12 @@ json Engine::beatPayloadLocked(bool bye)
         info["scale"] = std::nearbyint(GetDpiForSystem() / 96.0 * 100) / 100;
         return info;
     }();
+    return system;
+}
+
+json Engine::beatPayloadLocked(bool bye)
+{
+    const json& system = systemInfo();
     const auto median = [](const std::deque<double>& xs) -> json {
         if (xs.empty()) return nullptr;
         std::vector<double> v(xs.begin(), xs.end());
@@ -717,6 +751,9 @@ void Engine::beatLoop(int gen)
         payload = beatPayloadLocked(false);
     }
     const ApiResult r = m_server.beat(payload);
+    if (r.ok()) logStreak("beat", "", MAKINE_LOG_INFO, "Kullanım bildirimi yeniden gidiyor");
+    else logStreak("beat", std::to_string(r.status) + r.code(), MAKINE_LOG_WARN,
+                   "Kullanım bildirimi gitmedi (HTTP " + std::to_string(r.status) + "): " + r.error);
     double next = 300;
     {
         std::lock_guard lock(m_mutex);
@@ -917,7 +954,7 @@ Result Engine::invoke(std::string_view method, const json& params)
         applyStyleOutputs();
         publish();
         std::lock_guard lock(m_mutex);
-        return Result::ok(dump({{"style", m_style}}));
+        return Result::ok(dump({{"style", styleLocked()}}));
     }
     if (auto r = invokePools(method, params)) return *r;
     if (auto r = invokeOutputs(method, params)) return *r;
@@ -1015,6 +1052,19 @@ void Engine::onEvent(std::string_view event, const json& payload)
         syncHotkeys();
         publish();
     }
+}
+
+// The style as the player set it, with the plugin's defaults for what they left alone: the overlay, the outputs and the
+// screen all see these, and "Varsayılana dön" (keys back to null) brings them back.
+json Engine::styleLocked() const
+{
+    json s = m_style.is_object() ? m_style : json::object();
+    if (!s.contains("minShowMs")) s["minShowMs"] = kDefaultMinShowMs;
+    // "Yayında göster": on in console mode, where Live reads the console window and never the screen under the box; off
+    // in PC mode, where the box over the English line must stay out of the capture Live reads that line through (the
+    // launcher lifts a capturable box above the line instead)
+    if (!s.contains("showOnStream")) s["showOnStream"] = m_mode == "console";
+    return s;
 }
 
 json Engine::countersLocked() const
@@ -1393,6 +1443,7 @@ void Engine::signedIn(const json& profile)
 
 void Engine::signedOut(const std::string& message)
 {
+    logLine(MAKINE_LOG_INFO, "Oturum kapandı" + (message.empty() ? std::string() : ": " + message));
     {
         std::lock_guard lock(m_mutex);
         ++m_loginGen;
@@ -1426,9 +1477,12 @@ void Engine::handleAuthFailure(const ApiResult& r)
 void Engine::validateSession()
 {
     const ApiResult r = m_server.me();
+    if (r.ok()) logStreak("session", "", MAKINE_LOG_INFO, "Sunucuya yeniden ulaşıldı");
     if (r.ok()) return signedIn(r.data);
     if (r.status == 401) return signedOut("Oturumun süresi doldu. Lütfen yeniden giriş yapın.");
     if (r.code() == "banned") return signedOut(r.error);
+    logStreak("session", std::to_string(r.status) + r.code(), MAKINE_LOG_WARN,
+              "Oturum doğrulanamadı (HTTP " + std::to_string(r.status) + "): " + r.error + " · 30 sn sonra yeniden");
     {
         std::lock_guard lock(m_mutex);
         m_loginState = "offline";   // the token is kept
@@ -2095,9 +2149,12 @@ void Engine::translateJob(int line, std::string textUtf8, int seq, std::string s
 {
     {
         std::lock_guard lock(m_mutex);
-        if (m_dispatchSeq[line] != seq) return;   // a newer reading of this line is queued
-        const auto gone = m_goneAt.find(line);
-        if (gone != m_goneAt.end() && now() - gone->second > kStaleJobS) {
+        if (!m_lineBook.current(line, seq)) {   // a newer reading of this line is queued
+            ++m_dropSuperseded;
+            return;
+        }
+        if (const auto gone = m_lineBook.goneAt(line); gone && now() - *gone > kStaleJobS) {
+            ++m_dropStale;
             m_results.push_back({line, {}, {}});
             return;
         }
@@ -2157,9 +2214,11 @@ std::pair<std::string, std::string> Engine::translatePart(int line, const std::s
                 ++m_poolCount;
                 ++m_linesTotal;
                 ++m_sessionLines;
+                ++m_byOrigin["local"];
                 m_lastLine = {{"source", textUtf8}, {"text", prefix + hit->translation}, {"kind", hitKind}, {"origin", "local"}};
                 addHistoryLocked(textUtf8, prefix + hit->translation, hitKind, "local");
             }
+            logLine(MAKINE_LOG_DEBUG, "Satır " + std::to_string(line) + " ← yerel havuz (" + hitKind + "): " + clip(bare));
             fresh = true;
             return {hit->translation, hitKind};
         }
@@ -2168,18 +2227,22 @@ std::pair<std::string, std::string> Engine::translatePart(int line, const std::s
     {
         std::unique_lock lock(m_mutex);
         if (m_skipKeys.count(poolKey)) return {};
-        for (int attempt = 0; attempt < 2 && !owner; ++attempt) {
+        // up to two waits for another job asking the same; the cache is looked at after each
+        for (int attempt = 0; attempt < 3 && !owner; ++attempt) {
             const auto c = m_cache.find(key);
             if (c != m_cache.end() && (c->second.kind == "verified" || now() - c->second.at <= kCacheTtlS))
                 return {c->second.text, c->second.kind};
             if (!m_inflight.count(key)) {
                 m_inflight.insert(key);
                 owner = true;
-            } else {
+            } else if (attempt < 2) {
                 m_netCv.wait_for(lock, std::chrono::seconds(12), [&] { return m_quit || !m_inflight.count(key); });
             }
         }
-        if (!owner) return {};
+        if (!owner) {   // the other job still holds the line, or its answer was not cached (failed, hinted)
+            ++m_dropWaited;
+            return {};
+        }
     }
     struct InflightGuard {   // whatever happens below, the key leaves m_inflight and waiters wake
         Engine* e;
@@ -2229,7 +2292,6 @@ std::pair<std::string, std::string> Engine::translatePart(int line, const std::s
             noticeCode = "no_key";
             break;
         } else {
-            logLine(MAKINE_LOG_WARN, "Sunucu " + std::to_string(res.status) + ": " + res.error);
             retry = res.status == 502 || res.status == 504;
             if (retry) notice = "Çeviri servisi yanıt vermedi · yeniden deneniyor";
             if (retry) noticeCode = "upstream";
@@ -2237,12 +2299,20 @@ std::pair<std::string, std::string> Engine::translatePart(int line, const std::s
         if (!retry || attempt == 2) break;
         {
             std::lock_guard lock(m_mutex);
-            const auto gone = m_goneAt.find(line);
-            if (m_quit || (gone != m_goneAt.end() && now() - gone->second > kStaleJobS)) break;
+            const auto gone = m_lineBook.goneAt(line);
+            if (m_quit || (gone && now() - *gone > kStaleJobS)) break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
     const std::string translated = res.ok() ? str(res.data, "translated") : std::string();
+    if (res.ok()) {
+        logStreak("translate", "", MAKINE_LOG_INFO, "Çeviri istekleri yeniden yanıt alıyor");
+    } else if (res.status != 422) {
+        const std::string why = res.network() ? "sunucuya ulaşılamadı" : "HTTP " + std::to_string(res.status)
+                                                                            + (res.code().empty() ? "" : " " + res.code());
+        logStreak("translate", std::to_string(res.status) + res.code(), res.status == 401 ? MAKINE_LOG_INFO : MAKINE_LOG_WARN,
+                  "Çeviri alınamadı (" + why + "): " + res.error + " · satır " + std::to_string(line) + " " + clip(bare));
+    }
     // verified only for an approved pool line; a provisional pool answer is pending, a shared or own one
     // (DeepL's text another player already got) is machine — never shown as approved
     std::string kind = "api";
@@ -2256,14 +2326,19 @@ std::pair<std::string, std::string> Engine::translatePart(int line, const std::s
         ++m_addressFlips;
         logLine(MAKINE_LOG_DEBUG, "Hitap değişti (sen/siz), kural yok: " + bare);
     }
+    std::string noticeChanged;
     {
         std::lock_guard lock(m_mutex);
         if (!notice.empty()) {
+            if (noticeCode != m_noticeCode) noticeChanged = "Uyarı: " + notice;
             m_notice = notice;
             m_noticeCode = noticeCode;
         }
+        if (translated.empty() && res.status != 422) ++m_failedParts;
         if (!translated.empty()) {
+            ++m_byOrigin[str(res.data, "origin", "deepl")];
             if (m_notice.find("yeniden deneniyor") != std::string::npos) {
+                noticeChanged = "Uyarı kalktı: " + m_notice;
                 m_notice.clear();
                 m_noticeCode.clear();
             }
@@ -2282,6 +2357,14 @@ std::pair<std::string, std::string> Engine::translatePart(int line, const std::s
                           {"origin", str(res.data, "origin", "deepl")}};
             addHistoryLocked(textUtf8, prefix + translated, kind, str(res.data, "origin", "deepl"));
         }
+    }
+    if (!noticeChanged.empty()) logLine(MAKINE_LOG_WARN, noticeChanged);
+    if (!translated.empty()) {
+        std::string how = str(res.data, "origin", "deepl") + "/" + kind + " " + msText(requestMs);
+        if (const double server = num(res.data, "server_ms", -1); server >= 0) how += " (sunucu " + msText(server) + ")";
+        if (hinted) how += ", bağlamla";
+        if (!str(res.data, "variant").empty()) how += ", varyant " + str(res.data, "variant");
+        logLine(MAKINE_LOG_DEBUG, "Satır " + std::to_string(line) + " ← " + how + ": " + clip(bare));
     }
     fresh = fresh || !notice.empty() || !translated.empty();
     if (!translated.empty()) traceLine(ocrUs, requestStartUs, wallUs(), kind);
@@ -2619,8 +2702,7 @@ void Engine::handleEvents(const std::vector<LineEvent>& events, const std::u32st
         } else if (e.kind == LineEvent::Gone) {
             m_scheduler.sourceGone(e.id, e.t);
             std::lock_guard lock(m_mutex);
-            m_goneAt[e.id] = e.t;
-            if (m_goneAt.size() > 400) m_goneAt.erase(m_goneAt.begin());
+            m_lineBook.gone(e.id, e.t);
         } else {
             const std::string text = text::toUtf8(e.text);
             m_lineSource[e.id] = text;
@@ -2629,8 +2711,8 @@ void Engine::handleEvents(const std::vector<LineEvent>& events, const std::u32st
             std::string slug, name;
             {
                 std::lock_guard lock(m_mutex);
-                seq = ++m_dispatchSeq[e.id];
-                if (m_dispatchSeq.size() > 400) m_dispatchSeq.erase(m_dispatchSeq.begin());
+                seq = m_lineBook.dispatch(e.id);
+                ++m_dispatched;
                 slug = consentMissingLocked() ? std::string() : currentSlug();   // never to the GTA VI pool unasked
                 name = m_mode == "console" ? std::string(console::kGameName) : m_gameName;
             }
@@ -2645,7 +2727,7 @@ void Engine::showOverlay(const Display& d, const console::Box& rect, int chunk, 
     json style;
     {
         std::lock_guard lock(m_mutex);
-        style = m_style;
+        style = styleLocked();
     }
     const std::string text = text::toUtf8(d.text);
     json lines = json::array();   // one entry per speaker ("Jason: …", "Lucia: …")
@@ -2837,7 +2919,7 @@ void Engine::showLine(const Display& d, const console::Box& rect, double t)
     bool tv = false;
     {
         std::lock_guard lock(m_mutex);
-        style = m_style;
+        style = styleLocked();
         tv = m_mode == "console" && m_output == "tv";
     }
     int frameW = m_videoFrame ? m_videoFrame->w : 0;
@@ -2964,7 +3046,7 @@ void Engine::runCapture()
         const std::string mode = m_mode;
         const int styleVersion = m_styleVersion;
         // "En kısa gösterim" (0.3.2 min_show_ms): the shortest time a line stays up, on every output
-        m_scheduler.minBase = std::clamp(num(m_style, "minShowMs", 1200), 600.0, 3000.0) / 1000.0;
+        m_scheduler.minBase = std::clamp(num(m_style, "minShowMs", kDefaultMinShowMs), 600.0, 3000.0) / 1000.0;
         lock.unlock();
 
         double wait = kPollS;
@@ -2978,6 +3060,7 @@ void Engine::runCapture()
             if (!running) {
                 if (m_active) {
                     m_active = false;
+                    logSummary(false);
                     stopTracking();
                     setStatus("Durduruldu");
                 }
@@ -2989,8 +3072,19 @@ void Engine::runCapture()
                     activeMode = mode;
                     m_active = true;
                     m_host.emitEvent("telemetry.breadcrumb", dump({{"message", "reading started: " + mode}}));
-                    std::lock_guard guard(m_mutex);
-                    m_lastError.clear();
+                    std::string what;
+                    {
+                        std::lock_guard guard(m_mutex);
+                        m_lastError.clear();
+                        what = "Okuma başladı · mod " + mode + " · oyun "
+                               + (mode == "console" ? std::string(console::kGameName) : m_gameName.empty() ? "—" : m_gameName)
+                               + (mode == "console" ? " · çıktı " + m_output : std::string())
+                               + " · bölge " + (mode == "pc" ? (m_pcRegion ? "elle seçilmiş" : "kendiliğinden")
+                                                             : (m_consoleManual ? "elle seçilmiş" : "kendiliğinden"))
+                               + " · havuz " + (m_poolSlug.empty() ? "—" : m_poolSlug);
+                    }
+                    logLine(MAKINE_LOG_INFO, what);
+                    logSummary(true);   // the counters start here
                 }
                 if (!ensureOcr(error)) {
                     notifyError(error, "ocr_init");
@@ -3068,12 +3162,21 @@ void Engine::runCapture()
                         }
                     }
                     bool codeChanged = false;
+                    std::string codeWas;
                     {
                         std::lock_guard guard(m_mutex);
                         codeChanged = code != m_captureCode;
+                        codeWas = m_captureCode;
                         m_captureCode = code;
                     }
-                    if (codeChanged) publish();
+                    if (codeChanged) {
+                        logLine(code.empty() ? MAKINE_LOG_INFO : MAKINE_LOG_WARN,
+                                code.empty() ? "Okuma engeli kalktı: " + codeWas
+                                             : "Okuma engeli: " + code + (error.empty() ? std::string() : " · " + error));
+                        publish();
+                    }
+                    if (!reason.empty()) logStreak("target", reason, MAKINE_LOG_INFO, "Okunmuyor: " + reason);
+                    else if (read) logStreak("target", "", MAKINE_LOG_INFO, "Okuma sürüyor");
                     const double t = now();
                     const std::u32string reading = text::fromUtf8(filtered);
                     if (regrow) wait = 0;   // read the grown region at once; the cut reading is not a line
@@ -3106,6 +3209,7 @@ void Engine::runCapture()
                         m_chunks.clear();
                     }
                     if (read && !regrow) runFinder();
+                    if (now() - m_summary.at >= 60) logSummary(true);
                 }
             }
         } catch (const std::exception& e) {

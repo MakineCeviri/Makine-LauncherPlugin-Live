@@ -221,7 +221,7 @@ Makine'nin Makine Live ekranı `PluginManager.invoke(id, method, params)` ile ç
 | `box.move` | `{on?}` (yoksa tersine çevirir): altyazı kutusunu sürüklenebilir yapar / kilitler. Makine'nin isteğe bağlı `overlay.setMovable {on}` yöntemini çağırır; `on:false` yanıtı `{x, y}` (kutu merkezi, ekrana oran) getirirse `style.boxX/boxY` olarak saklanır. Makine bu yöntemi bilmiyorsa `E_UNSUPPORTED` ve `boxMove.supported: false`. Sürüklemeden sonra Makine `overlay.moved {x, y, width, height}` (fiziksel px) olayını da gönderir; aynı yere çevrilip saklanır (manifestte bildirilmez: Makine bu olayı yalnız taşıyan eklentiye yollar) |
 | `readOnce` | → `{text, filtered, region, window}`: bölgeyi bir kez okur, çevirmez |
 | `autoStart.set` / `usageReport.set` | `{enabled}` → Makine'nin ayar deposuna `settings.set` ile yazılır (manifest ayarları; Makine `autoStart`'ı eklenti kapalıyken de okur) |
-| `style.set` | `{preset, font, sizePx, …}` (Makine'nin `overlay.show.style` anahtarları; `null` siler) → `{style}`. `minShowMs` (600–3000, varsayılan 1200; 0.3.2'deki "En kısa gösterim"): bir satırın en az ekranda kalma süresi, her çıktıda (kutu, TV, telefon / OBS) |
+| `style.set` | `{preset, font, sizePx, …}` (Makine'nin `overlay.show.style` anahtarları; `null` siler) → `{style}`. `minShowMs` (600–3000, varsayılan 600; 0.3.2'deki "En kısa gösterim"): bir satırın en az ekranda kalma süresi, her çıktıda (kutu, TV, telefon / OBS). Oyuncunun ayarlamadığı anahtarlar varsayılanlarıyla gider (`state.style` ve `overlay.show` aynı): `minShowMs` 600, `showOnStream` konsol modunda açık (Live konsol penceresini okur, kutunun altını değil), PC modunda kapalı (kutu okunan İngilizce satırın üstünü örtebilsin diye yakalamaya görünmez). Bu değişikliği taşıyan Makine sürümü ayrıca `fontWeight`, `animIn`, `animChange` anahtarlarını da tanır; eskileri bunları yok sayar |
 | `output.set` | `{output: "pc" \| "tv" \| "phone"}`: konsol modunda altyazı nerede (Remote Play penceresinin üstü / Makine TV / telefon-tablet sayfası) |
 | `obs.set` | `{enabled}` → `{obsUrl}`: OBS tarayıcı kaynağı (`http://127.0.0.1:47712/obs`, yalnız bu bilgisayar) |
 | `tv.discover` | ev ağında Makine TV arar (~1,6 sn); sonuç `ui.state.tv.found` |
@@ -364,11 +364,15 @@ yoklama yalnız bu bilgisayardaki havuzları, GTA VI'ı ve oynanan oyunu sorar (
 D1 okuması demek); tüm kütüphane `pools.refresh` ile. Her yoklamanın sonunda burada satırı olan (`local > 0`) ve
 `outdated` olan havuzlar sormadan indirilir; oyuncunun hiç seçmediği (`missing`) havuz kendiliğinden inmez.
 
-**Duyurular, destek, bağış.** Sunucunun duyuruları `announcements`'ta; ekip bir oturumun kaydını isterse
-(`beat` → `log_request`) eklentinin kendi kayıt satırları (bellekte son 512 KB) önce Makine'nin Sentry Logs'una
-(`telemetry.logs`) gider ve istek `log_sent` ile yanıtlanır; Makine Sentry'ye gönderemezse ya da sunucu `log_sent`'i
-tanımıyorsa (bugünkü Makine-WEB: 400) kayıt gzip ile `log_upload`'a da gider. İkisinden biri tutunca `support` kartı çıkar.
-Bağış bağlantısı `https://makineceviri.org/destek` (site bağış sayfasına yönlendirir), `ui.openUrl` ile açılır.
+**Duyurular, destek, bağış.** Sunucunun duyuruları `announcements`'ta. Eklenti kendi kaydını `dataDir\logs\makine-live.log`'a
+yazar (4 MB'ta `makine-live.1.log`'a döner; Makine yeniden açılınca önceki oturum kaybolmaz): oturumun başı, okumanın
+başlayıp durması, okuma engelleri, sunucu hataları (her sorunun ilki uyarı, tekrarları ayrıntı düzeyinde), satır başına
+çevirinin nereden geldiği ve süresi, okurken dakikada bir özet (yeni / gönderilen / çevrilen satır, kaynağa göre dağılım,
+düşen işler, OCR ve istek süreleri, kuyruklar). Ekip bir oturumun kaydını isterse (`beat` → `log_request`) en üstte
+durum özeti (sürüm, sistem, oyun, mod, sayaçlar, süren sorunlar), altında dosyanın son ~2,75 MB'ı gzip ile `log_upload`'a
+gider. Makine'nin Sentry Logs'una (`telemetry.logs` → `log_sent`) yalnız yükleme kalıcı olarak reddedilirse gider; portal
+Sentry'deki kaydı ancak Worker'da `SENTRY_API_TOKEN` varken okur, yokken sunucu `log_sent`'i 409 ile geri çevirir.
+Kayıt tutunca `support` kartı çıkar. Bağış bağlantısı `https://makineceviri.org/destek` (site bağış sayfasına yönlendirir), `ui.openUrl` ile açılır.
 
 **Konsol / yakalama kaynakları** (öncelik: GTA VI, PlayStation ve Xbox): PS Remote Play, chiaki / chiaki-ng, Asobi,
 PXPlay (PS5); Xbox uygulaması (bulut ve uzaktan oynatma dahil), Greenlight (Xbox); Elgato 4K Capture Utility, Elgato
@@ -379,8 +383,8 @@ Studio, AVerMedia RECentral, AVerMedia Streaming Center, OBS projektörü, Windo
 doğrulanırken gelen `game.started` bekletilir) ve `usageReport` (varsayılan açık). Kullanım bildirimi 0.3.2'deki
 `net/telemetry.py` ile aynıdır: girişten 2 sn sonra ve sunucunun söylediği `beat_s` aralığında `POST /api/live/app?action=beat`
 (oyun, mod, okuma süresi, çevrilen satır, sistem ve hız bilgisi; ekran görüntüsü ya da okunan metin gitmez), çıkışta ve
-kapanışta `bye`. `usageReport` kapalıysa hiç gönderilmez. Yanıttaki `log_request` yanıtlanır: eklentinin bellekteki son kayıt
-satırları gönderilir (yukarıda, `support` kartı). Konsol görüntüsünü getiren uygulamalar (PS Remote Play, Asobi,
+kapanışta `bye`. `usageReport` kapalıysa hiç gönderilmez. Yanıttaki `log_request` yanıtlanır: durum özeti ve kayıt
+dosyasının sonu gönderilir (yukarıda, `support` kartı). Konsol görüntüsünü getiren uygulamalar (PS Remote Play, Asobi,
 chiaki, Xbox uygulaması, Greenlight) PC modunda da GTA VI sayılır.
 
 ## Proje yapısı

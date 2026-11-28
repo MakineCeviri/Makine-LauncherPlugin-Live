@@ -7,7 +7,7 @@ makine-plugin-host.exe against the offline test server (tools/offline.py, pools 
   - ui.state pools: the library (games.list), GTA VI, states, order; pools.refresh / download / downloadAll;
     new approvals of a pool this PC has come down by themselves after a refresh
   - maintenance stops reading and reading starts again when it ends
-  - the log the team asked for reaches the server when Sentry took it but the server has no log_sent
+  - the log the team asked for goes to our own server (not Sentry): the state on top, the log file below
 
     py tests/pools_e2e.py        host: MAKINE_PLUGIN_HOST, else ../../Makine-Launcher or C:\Makine-Launcher build/dev
 """
@@ -64,7 +64,7 @@ class Handler(Base):
                                     "update": {"latest": None, "available": False, "mandatory": False},
                                     "announcements": []})
         if u.path == "/api/live/app" and action in ("log_sent", "log_upload"):
-            LOGS.append((action, len(body.get("_raw", b""))))
+            LOGS.append((action, body.get("_raw", b"")))
             if action == "log_sent":   # Makine-WEB has no log_sent: "Geçersiz işlem."
                 return self._send(400, {"success": False, "error": "Geçersiz işlem."})
         return super()._route(method, body)
@@ -202,11 +202,15 @@ check(item(done, "heavy-rain")["local"] == 3, "downloadAll fetched it")
 i = s.cmd("pools.downloadAll {}")
 check("hepsi güncel" in s.reply(i), "nothing left to download " + s.reply(i))
 
-# the support log: Sentry (telemetry.logs) took it, the server has no log_sent → uploaded as well
+# the support log: uploaded to our own server, never through Sentry (the portal could not read it there). Stored
+# gzip does not compress, so the text is readable in the body: the state on top, the log file below.
 sup = s.wait_for(lambda x: x.get("support") is not None, 20)
-check(sup.get("support") is not None and any(a == "log_sent" for a, n in LOGS)
-      and any(a == "log_upload" and n > 20 for a, n in LOGS),
-      "support log: log_sent refused → uploaded, the card shows " + json.dumps(LOGS))
+uploads = [raw for a, raw in LOGS if a == "log_upload"]
+check(sup.get("support") is not None and bool(uploads) and not any(a == "log_sent" for a, _ in LOGS),
+      "support log: uploaded, not sent to Sentry " + json.dumps([(a, len(r)) for a, r in LOGS]))
+last = uploads[-1] if uploads else b""
+check("sürüm:".encode() in last and "satırlar:".encode() in last and "kayıt (dosya".encode() in last
+      and "açıldı".encode() in last, "support log: the state on top, the log file (with this session's start) below")
 
 # maintenance: reading stops and starts again by itself
 s.cmd('mode.set {"mode":"console"}')

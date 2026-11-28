@@ -81,6 +81,7 @@ add_library(live-logic STATIC
     src/adb.cpp
     src/webos_install.cpp
     src/gzip_store.cpp
+    src/log_file.cpp
     src/text_mask.cpp
     src/subtitle_finder.cpp
     src/fit.cpp
@@ -179,7 +180,7 @@ if(MINGW)
     target_link_options(live_logic_test PRIVATE -static)
 endif()
 add_test(NAME text_fix COMMAND text_fix_test ${CMAKE_SOURCE_DIR}/resources/en_words.txt)
-foreach(case normalization garbage ocr_filter subtitle console local_pool pool_list speaker line_issues clipped_edge fuzzy_match scene)
+foreach(case normalization garbage ocr_filter subtitle console local_pool pool_list speaker line_issues clipped_edge fuzzy_match scene line_book)
     add_test(NAME ${case} COMMAND live_logic_test ${case} ${CMAKE_SOURCE_DIR})
 endforeach()
 add_executable(live_outputs_test tests/cpp/test_outputs.cpp)
@@ -188,7 +189,7 @@ live_warnings(live_outputs_test)
 if(MINGW)
     target_link_options(live_outputs_test PRIVATE -static)
 endif()
-foreach(case discord discord_pipe gzip adb_key web web_limits hotkeys tv_link)
+foreach(case discord discord_pipe gzip log_file adb_key web web_limits hotkeys tv_link)
     add_test(NAME ${case} COMMAND live_outputs_test ${case})
 endforeach()
 add_executable(live_fit_test tests/cpp/test_fit.cpp)
