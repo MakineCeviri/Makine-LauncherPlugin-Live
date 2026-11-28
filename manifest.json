@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "org.makineceviri.live",
   "name": "Makine Live",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Oyundaki İngilizce altyazıyı okur, Makine Çeviri'nin ortak çeviri havuzundan Türkçesini getirir ve oyunun üstünde gösterir. PC oyunları ve PS5 / Xbox (Remote Play, Xbox uygulaması, yakalama kartı).",
   "publisher": "Makine Çeviri",
   "license": "AGPL-3.0-only WITH Commons-Clause",

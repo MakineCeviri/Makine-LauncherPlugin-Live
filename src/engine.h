@@ -19,6 +19,8 @@
 #include "console_mode.h"
 #include "garbage.h"
 #include "hotkeys.h"
+#include "line_book.h"
+#include "log_file.h"
 #include "local_pool.h"
 #include "ocr_ort.h"
 #include "pool_list.h"
@@ -125,6 +127,7 @@ private:
     void syncHotkeys();                       // never under m_mutex
     bool growForCutLine(bool screen);          // capture thread
     nlohmann::json countersLocked() const;
+    nlohmann::json styleLocked() const;   // m_style with the defaults (minShowMs, showOnStream by mode)
     void onHotkey(const std::string& action);
     void addHistoryLocked(const std::string& source, const std::string& text, const std::string& kind,
                           const std::string& origin);
@@ -174,7 +177,13 @@ private:
     void notifyError(const std::string& message, const char* reason, const char* level = "error");
     void report(const char* reason, const char* level, const std::string& message);
     void maybeAutoStart();
-    void logLine(int32_t level, const std::string& message);   // to the host log and the support log ring
+    void logLine(int32_t level, const std::string& message);   // to the host log, the log file and the ring
+    // A failure that repeats line after line (offline, quota…) in one stream ("translate", "beat"): the first of a
+    // streak at `level`, its repeats at debug. An empty `key` closes the streak (logged when there was one).
+    void logStreak(const std::string& stream, const std::string& key, int32_t level, const std::string& message);
+    void logSummary(bool reading);   // capture thread: a minute's numbers while reading
+    static const nlohmann::json& systemInfo();   // Windows, CPU, RAM, screens (the usage report's info)
+    std::string supportSnapshotLocked() const;   // the state at the top of the support log
 
     // engine_outputs.cpp: overlay / TV / phone / OBS routing, Discord, TV install, announcements, support
     void startOutputs();
@@ -285,8 +294,7 @@ private:
     bool m_resumeAfterMaintenance = false;     // reading stopped for maintenance: it starts again after
     // translation bookkeeping
     std::deque<Translated> m_results;
-    std::unordered_map<int, int> m_dispatchSeq;
-    std::unordered_map<int, double> m_goneAt;
+    LineBook m_lineBook;                       // per line: its last dispatch, when its source left (line_book.h)
     std::set<std::u32string> m_skipKeys;       // the server called them garbage (422)
     std::map<std::u32string, CachedTranslation> m_cache;
     std::set<std::u32string> m_inflight;
@@ -305,6 +313,12 @@ private:
     double m_runAcc = 0;
     int m_linesTotal = 0, m_linesSent = 0, m_sessionLines = 0, m_errors = 0, m_poolCount = 0, m_apiCount = 0;
     std::deque<double> m_ocrMs, m_poolMs, m_apiMs;
+    // where lines went, for the log's summaries and the support log: dispatched to a job, translated by origin,
+    // dropped (a newer reading superseded the job, its source had left, another job for the same line timed out),
+    // or no answer
+    int m_dispatched = 0, m_dropSuperseded = 0, m_dropStale = 0, m_dropWaited = 0, m_failedParts = 0;
+    std::map<std::string, int> m_byOrigin;
+    std::map<std::string, std::string> m_streaks;   // logStreak: each stream's current failure
     // outputs (engine_outputs.cpp)
     std::string m_output = "pc";               // console mode: pc | tv | phone
     bool m_obs = false, m_donateSeen = false, m_tvSearching = false;
@@ -366,6 +380,12 @@ private:
     std::mutex m_logMutex;
     std::deque<std::string> m_logRing;
     size_t m_logBytes = 0;
+    LogFile m_logFile;                         // under m_logMutex
+    struct Summary {                           // capture thread: the numbers at the last logSummary
+        double at = -1;
+        int lines = 0, dispatched = 0, translated = 0, superseded = 0, stale = 0, waited = 0, failed = 0, errors = 0;
+        std::map<std::string, int> byOrigin;
+    } m_summary;
 
     std::thread m_captureThread;
     std::vector<std::thread> m_netThreads;

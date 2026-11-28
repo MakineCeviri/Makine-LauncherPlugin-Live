@@ -4,10 +4,11 @@
 // C++ ports of the Python harness tests: the text rules must give the same answers as
 // makine_live (and the server) or garbage reaches the shared pool.
 //   live_logic_test <case> <repo root>
-// Cases: normalization, garbage, ocr_filter, subtitle, console, local_pool (ctest runs each).
+// Cases: normalization, garbage, ocr_filter, subtitle, console, local_pool, line_book… (ctest runs each).
 
 #include "console_mode.h"
 #include "garbage.h"
+#include "line_book.h"
 #include "scene.h"
 #include "local_pool.h"
 #include "pool_list.h"
@@ -774,6 +775,34 @@ void testLocalPool()
     std::filesystem::remove_all(dir, ec);
 }
 
+// The reading loop's per-line bookkeeping (line_book.h). Translations stopped after ~450 lines of a session when it
+// was an unordered_map trimmed with erase(begin()): past 400 lines every new line erased its own dispatch.
+void testLineBook()
+{
+    LineBook book;
+    bool allCurrent = true;
+    for (int id = 1; id <= 2000; ++id) {
+        const int seq = book.dispatch(id);
+        book.gone(id - 1, id * 1.0);
+        allCurrent = allCurrent && seq == 1 && book.current(id, seq);
+    }
+    check(allCurrent, "every new line's job is the current one, past 400 lines too");
+    check(book.size() == 400, "bounded: " + std::to_string(book.size()));
+    check(!book.current(1, 1) && book.current(2000, 1) && book.current(1601, 1) && !book.current(1600, 1),
+          "the oldest ids go first");
+    check(book.goneAt(1999) == 2000.0 && !book.goneAt(1), "gone times: kept for recent lines, the oldest go");
+
+    const int s1 = book.dispatch(2000), s2 = book.dispatch(2000);   // the line grew: two newer readings
+    check(s1 == 2 && s2 == 3 && !book.current(2000, 1) && !book.current(2000, s1) && book.current(2000, s2),
+          "a newer reading supersedes the older job");
+    check(!book.current(5000, 1), "a line never dispatched has no current job");
+
+    LineBook small(3);
+    for (int id : {10, 11, 12, 13}) small.dispatch(id);
+    small.dispatch(9);   // an id below the others (never from LineTracker): it is kept, it is the one just added
+    check(small.current(9, 1) && small.current(13, 1), "the line just dispatched is never the one trimmed");
+}
+
 void testPoolList()
 {
     using pools::Entry;
@@ -855,6 +884,7 @@ int main(int argc, char** argv)
         {"subtitle", testSubtitle},           {"console", testConsole},   {"local_pool", testLocalPool},
         {"speaker", testSpeaker},             {"line_issues", testLineIssues}, {"clipped_edge", testClippedEdge},
         {"fuzzy_match", testFuzzyMatch},     {"scene", testScene},     {"pool_list", testPoolList},
+        {"line_book", testLineBook},
     };
     const auto it = cases.find(name);
     if (it == cases.end()) {

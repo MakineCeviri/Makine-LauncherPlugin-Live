@@ -34,6 +34,9 @@ namespace {
 
 constexpr const char* kDonateUrl = "https://makineceviri.org/destek";   // the site redirects to the donation page
 constexpr size_t kLogRingBytes = 512 * 1024;
+// The end of the log file in the support log. The upload is stored gzip (no compression) and the server takes up to
+// 3 MB: room is left for the header.
+constexpr size_t kSupportLogBytes = 2816 * 1024;
 
 std::string dump(const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); }
 
@@ -89,12 +92,117 @@ void Engine::logLine(int32_t level, const std::string& message)
     static const char* names[] = {"debug", "info", "warn", "error"};
     std::string line = nowText() + " " + names[std::clamp(level, 0, 3)] + " " + message + "\n";
     std::lock_guard lock(m_logMutex);
+    m_logFile.write(line);
     m_logBytes += line.size();
     m_logRing.push_back(std::move(line));
     while (m_logBytes > kLogRingBytes && !m_logRing.empty()) {
         m_logBytes -= m_logRing.front().size();
         m_logRing.pop_front();
     }
+}
+
+void Engine::logStreak(const std::string& stream, const std::string& key, int32_t level, const std::string& message)
+{
+    bool first = false;
+    {
+        std::lock_guard lock(m_mutex);
+        std::string& cur = m_streaks[stream];
+        if (key.empty() && cur.empty()) return;
+        first = key != cur;
+        cur = key;
+    }
+    logLine(first ? level : MAKINE_LOG_DEBUG, message);
+}
+
+void Engine::logSummary(bool reading)
+{
+    const auto p50 = [](const std::deque<double>& xs) -> std::string {
+        if (xs.empty()) return "—";
+        std::vector<double> v(xs.begin(), xs.end());
+        std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end());
+        return std::to_string(static_cast<int64_t>(std::nearbyint(v[v.size() / 2]))) + " ms";
+    };
+    Summary s;
+    std::string tail;
+    {
+        std::lock_guard lock(m_mutex);
+        s = {now(), m_lines, m_dispatched, m_linesTotal, m_dropSuperseded, m_dropStale, m_dropWaited, m_failedParts, m_errors, m_byOrigin};
+        tail = " | OCR p50 " + p50(m_ocrMs) + " · havuz p50 " + p50(m_poolMs) + " · çeviri p50 " + p50(m_apiMs)
+               + " | iş kuyruğu " + std::to_string(m_jobs.size()) + " · yolda " + std::to_string(m_inflight.size())
+               + " · önbellek " + std::to_string(m_cache.size()) + " · satır defteri " + std::to_string(m_lineBook.size());
+        if (!reading) tail += " | okuma durdu, bu oturumda " + std::to_string(m_sessionLines) + " satır çevrildi";
+    }
+    const Summary was = std::exchange(m_summary, s);
+    if (was.at < 0) return;   // the first call only sets the baseline
+    const auto d = [](int a, int b) { return std::to_string(a - b); };
+    if (reading && s.lines == was.lines && s.dispatched == was.dispatched && s.translated == was.translated
+        && s.failed == was.failed && s.errors == was.errors)
+        return;   // a quiet minute (menus, no subtitle): nothing to say
+    std::string origins;
+    for (const auto& [origin, n] : s.byOrigin) {
+        const auto it = was.byOrigin.find(origin);
+        const int delta = n - (it == was.byOrigin.end() ? 0 : it->second);
+        if (delta) origins += (origins.empty() ? "" : ", ") + origin + " " + std::to_string(delta);
+    }
+    logLine(MAKINE_LOG_INFO, "Özet " + std::to_string(static_cast<int>(std::nearbyint(s.at - was.at))) + " sn: yeni satır +"
+                                 + d(s.lines, was.lines) + " · gönderilen +" + d(s.dispatched, was.dispatched) + " · çevrilen +"
+                                 + d(s.translated, was.translated) + (origins.empty() ? "" : " (" + origins + ")") + " · cevapsız +"
+                                 + d(s.failed, was.failed) + " · yeni okumayla geçen +" + d(s.superseded, was.superseded)
+                                 + " · bayat +" + d(s.stale, was.stale) + " · beklerken düşen +" + d(s.waited, was.waited)
+                                 + " · hata +" + d(s.errors, was.errors) + tail);
+}
+
+std::string Engine::supportSnapshotLocked() const
+{
+    const auto median = [](const std::deque<double>& xs) -> std::string {
+        if (xs.empty()) return "—";
+        std::vector<double> v(xs.begin(), xs.end());
+        std::sort(v.begin(), v.end());
+        return std::to_string(static_cast<int64_t>(std::nearbyint(v[v.size() / 2]))) + " ms";
+    };
+    const json& sys = systemInfo();
+    const bool console = m_mode == "console";
+    std::string origins;
+    for (const auto& [origin, n] : m_byOrigin) origins += (origins.empty() ? "" : ", ") + origin + " " + std::to_string(n);
+    const json reason = reasonLocked();
+    const auto pool = m_poolLocal.find(m_poolSlug);
+    std::string s;
+    const auto row = [&s](const std::string& k, const std::string& v) { s += k + ": " + v + "\n"; };
+    row("sürüm", m_init.version + " (Makine " + m_init.launcherVersion + ")");
+    row("zaman", nowText());
+    row("açık", std::to_string(static_cast<int64_t>(std::time(nullptr)) - m_startedAt) + " sn");
+    row("sistem", sys.value("os", std::string("?")) + " · " + sys.value("cpu", std::string("?")) + " · RAM "
+                      + (sys.contains("ram_gb") ? sys["ram_gb"].dump() : std::string("?")) + " GB · ekran "
+                      + sys.value("screen", std::string("?")) + " ×" + (sys.contains("scale") ? sys["scale"].dump() : std::string("?"))
+                      + " · " + (sys.contains("monitors") ? sys["monitors"].dump() : std::string("?")) + " monitör");
+    row("hesap", m_loginState + (m_user.empty() ? "" : " · " + m_user + (m_role.empty() ? "" : " (" + m_role + ")")));
+    row("oyun", console ? std::string(console::kGameName) + " (konsol)"
+                        : (m_gameName.empty() ? std::string("—") : m_gameName + " · " + m_gameSlug)
+                              + (m_gameUnknown ? " · tanınmadı" : ""));
+    row("mod", m_mode + (console ? " · çıktı " + m_output + (m_obs ? " + OBS" : "") : std::string()));
+    row("okuma", m_running ? "açık, " + std::to_string(static_cast<int64_t>(std::time(nullptr)) - m_readingSince) + " sn" : "kapalı");
+    row("durum", m_status + (reason.is_object() ? " · engel " + reason.value("code", std::string()) : std::string())
+                     + (m_notice.empty() ? std::string() : " · uyarı " + m_notice));
+    row("bakım", m_maintenance ? "evet" : m_blocked ? "sürüm desteklenmiyor" : "hayır");
+    row("satırlar", "okunan " + std::to_string(m_lines) + " · gönderilen " + std::to_string(m_dispatched) + " · çevrilen "
+                        + std::to_string(m_linesTotal) + " (bu okumada " + std::to_string(m_sessionLines) + ")"
+                        + (origins.empty() ? "" : " · " + origins));
+    row("düşen", "cevapsız " + std::to_string(m_failedParts) + " · yeni okumayla geçen " + std::to_string(m_dropSuperseded)
+                     + " · bayat " + std::to_string(m_dropStale) + " · beklerken " + std::to_string(m_dropWaited)
+                     + " · sunucunun çöp saydığı " + std::to_string(m_skipKeys.size()));
+    row("süreler", "OCR p50 " + median(m_ocrMs) + " · havuz p50 " + median(m_poolMs) + " · çeviri p50 " + median(m_apiMs));
+    row("içerde", "iş kuyruğu " + std::to_string(m_jobs.size()) + " · yolda " + std::to_string(m_inflight.size()) + " · önbellek "
+                      + std::to_string(m_cache.size()) + " · satır defteri " + std::to_string(m_lineBook.size()) + " · sonuç "
+                      + std::to_string(m_results.size()));
+    row("yerel havuz", m_poolSlug.empty() ? "—"
+                                          : m_poolSlug + " · " + (pool == m_poolLocal.end() ? std::string("özet yok")
+                                                                                             : std::to_string(pool->second.local) + " onaylı satır"));
+    row("hatalar", std::to_string(m_errors) + (m_lastError.empty() ? "" : " · son: " + m_lastError));
+    std::string streaks;
+    for (const auto& [stream, key] : m_streaks)
+        if (!key.empty()) streaks += (streaks.empty() ? "" : ", ") + stream + " " + key;
+    if (!streaks.empty()) row("süren sorun", streaks);
+    return s;
 }
 
 void Engine::onLogRequest(const std::string& requestId)
@@ -105,60 +213,64 @@ void Engine::onLogRequest(const std::string& requestId)
         m_logSending = requestId;
     }
     post([this, requestId] {
-        std::string text;
+        logLine(MAKINE_LOG_INFO, "Makine Live ekibi bu oturumun kaydını istedi; gönderiliyor");
+        std::string head;
         {
             std::lock_guard lock(m_mutex);
-            text = "──── Makine Live günlüğü\nsürüm: " + m_init.version + " (Makine " + m_init.launcherVersion
-                   + ")\nzaman: " + nowText() + "\noyun: " + (m_gameName.empty() ? "—" : m_gameName) + "\nmod: " + m_mode
-                   + "\n\n";
+            head = "──── Makine Live günlüğü\n" + supportSnapshotLocked() + "\n";
         }
-        json lines = json::array();
-        for (size_t a = 0, b; a < text.size(); a = b + 1) {   // the header, one line each
-            b = text.find('\n', a);
-            if (b == std::string::npos) b = text.size();
-            lines.push_back(text.substr(a, b - a));
-        }
-        std::string ring;
+        // The log file holds the sessions before this one too (a restart after the problem); the ring is what this
+        // session logged when the file could not be opened
+        std::string body;
+        std::vector<std::string> ringLines;
+        bool fromFile = false;
         {
             std::lock_guard lock(m_logMutex);
+            fromFile = m_logFile.isOpen();
+            if (fromFile) body = m_logFile.tail(kSupportLogBytes);
             for (const auto& l : m_logRing) {
-                ring += l;
+                if (!fromFile) body += l;
+                ringLines.push_back(l);
+            }
+        }
+        const std::string text = head + "──── kayıt (" + (fromFile ? "dosya, önceki oturumlarla" : "bellek") + ")\n" + body;
+        // Our own store first (the portal reads it there); Sentry Logs through the launcher only when the upload is
+        // refused for good. Sentry first left the team with logs the portal could not read (no token on the Worker).
+        std::string gz = gzipStored(text);
+        ApiResult r = m_server.uploadLog(requestId, gz);
+        bool sentry = false;
+        if (!r.ok() && !r.network() && r.status != 401 && r.status != 404) {
+            json lines = json::array();
+            for (size_t a = 0, b; a < head.size(); a = b + 1) {   // the header, one line each
+                b = head.find('\n', a);
+                if (b == std::string::npos) b = head.size();
+                lines.push_back(head.substr(a, b - a));
+            }
+            for (const auto& l : ringLines) {
                 // "<time> <level> <message>\n" (logLine)
                 const size_t s1 = l.find(' '), s2 = s1 == std::string::npos ? s1 : l.find(' ', s1 + 1);
                 const std::string level = s2 == std::string::npos ? "info" : l.substr(s1 + 1, s2 - s1 - 1);
                 lines.push_back({{"level", level}, {"body", l.substr(0, l.size() - (!l.empty() && l.back() == '\n'))}});
             }
-        }
-        text += ring;
-        // Sentry Logs through the launcher first (the portal reads it there); our own upload when that is off or fails.
-        json attrs = {{"log_request", requestId}};
-        {
-            std::lock_guard lock(m_mutex);
-            attrs["mode"] = m_mode == "console" ? "konsol" : "pc";
-        }
-        // A log Sentry already took is not sent again: only the answer to the request is retried.
-        bool sentry = false;
-        {
-            std::lock_guard lock(m_mutex);
-            sentry = m_logInSentry == requestId;
-        }
-        if (!sentry) {
-            const Result viaSentry = m_host.call("telemetry.logs", dump({{"lines", lines}, {"attributes", attrs}}));
-            sentry = viaSentry.status == MAKINE_OK && json::parse(viaSentry.json, nullptr, false) == json(true);
-            if (sentry) {
+            json attrs = {{"log_request", requestId}};
+            {
                 std::lock_guard lock(m_mutex);
-                m_logInSentry = requestId;
+                attrs["mode"] = m_mode == "console" ? "konsol" : "pc";
+                sentry = m_logInSentry == requestId;   // a log Sentry already took is not sent again
             }
+            if (!sentry) {
+                const Result viaSentry = m_host.call("telemetry.logs", dump({{"lines", lines}, {"attributes", attrs}}));
+                sentry = viaSentry.status == MAKINE_OK && json::parse(viaSentry.json, nullptr, false) == json(true);
+                if (sentry) {
+                    std::lock_guard lock(m_mutex);
+                    m_logInSentry = requestId;
+                }
+            }
+            if (sentry) r = m_server.logSent(requestId);
         }
-        std::string gz = sentry ? std::string() : gzipStored(text);
-        ApiResult r = sentry ? m_server.logSent(requestId) : m_server.uploadLog(requestId, gz);
-        // A server without log_sent (Makine-WEB answers 400 "Geçersiz işlem.") never closes the request, and its
-        // portal reads the log only from its own store: then the log goes there as well
-        if (sentry && !r.ok() && !r.network() && r.status != 401) {
-            gz = gzipStored(text);
-            r = m_server.uploadLog(requestId, gz);
-            if (r.ok()) sentry = false;   // sizeKb: what was uploaded
-        }
+        if (!r.ok())
+            logLine(MAKINE_LOG_WARN, "İstenen kayıt gönderilemedi (HTTP " + std::to_string(r.status) + "): " + r.error
+                                         + " · bir sonraki bildirimde yeniden denenecek");
         {
             std::lock_guard lock(m_mutex);
             if (!r.ok()) {
@@ -244,7 +356,7 @@ void Engine::applyStyleOutputs()
     json s;
     {
         std::lock_guard lock(m_mutex);
-        s = m_style;
+        s = styleLocked();
     }
     const int size = static_cast<int>(num(s, "sizePx", 26));
     const int opacity = str(s, "preset") == "minimal" ? 0 : static_cast<int>(std::lround(num(s, "bandOpacity", 0.78) * 100));

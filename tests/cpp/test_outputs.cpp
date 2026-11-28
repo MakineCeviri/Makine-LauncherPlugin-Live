@@ -9,6 +9,7 @@
 #include "discord.h"
 #include "gzip_store.h"
 #include "hotkeys.h"
+#include "log_file.h"
 #include "subtitle_web.h"
 #include "tv_link.h"
 
@@ -119,6 +120,38 @@ void testGzip()
               && static_cast<unsigned char>(gz[10 + 3 * (5 + 65535)]) == 1,
           "only the last block is final");
     check(gzipStored("").size() == 10 + 5 + 8, "empty input");
+}
+
+// The log on disk (log_file.h): appends across opens (a restart keeps the session before), rotates past its
+// size to makine-live.1.log, and the support log's tail spans both files from a line start.
+void testLogFile()
+{
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("live_log_test_" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::remove_all(dir);
+    {
+        LogFile log(1000);
+        check(log.open(dir.wstring()) && log.isOpen(), "opens and creates the folder");
+        log.write("eski oturum\n");
+    }
+    {
+        LogFile log(1000);
+        log.open(dir.wstring());
+        log.write("yeni oturum\n");
+        check(log.tail(1 << 20) == "eski oturum\nyeni oturum\n", "a second open appends: the session before stays");
+        for (int i = 0; i < 100; ++i) log.write("satır " + std::to_string(i) + "\n");
+        check(std::filesystem::exists(dir / "makine-live.1.log") && std::filesystem::file_size(dir / "makine-live.log") <= 1000,
+              "past its size the file rotates");
+        const std::string all = log.tail(1 << 20);
+        check(all.find("satır 99\n") != std::string::npos && all.size() <= 2000 && all.size() > 1000,
+              "the tail spans both files (" + std::to_string(all.size()) + " bytes)");
+        const std::string some = log.tail(50), last = "satır 99\n";
+        check(some.size() <= 50 && some.size() >= last.size() && some.compare(some.size() - last.size(), last.size(), last) == 0
+                  && some.rfind("sat", 0) == 0,
+              "a short tail starts at a line and ends with the last one: " + some);
+        check(log.tail(0).empty(), "no room, nothing");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }
 
 // adbd's check (mincrypt RSA_verify, e = 65537): Montgomery arithmetic with n0inv and rr from the
@@ -463,7 +496,7 @@ int main(int argc, char** argv)
     WSADATA d;
     WSAStartup(MAKEWORD(2, 2), &d);
     const std::map<std::string, std::function<void()>> cases{
-        {"discord", testDiscord}, {"discord_pipe", testDiscordPipe}, {"gzip", testGzip}, {"adb_key", testAdbKey}, {"web", testWeb}, {"web_limits", testWebLimits}, {"hotkeys", testHotkeys}, {"tv_link", testTvLink}};
+        {"discord", testDiscord}, {"discord_pipe", testDiscordPipe}, {"gzip", testGzip}, {"log_file", testLogFile}, {"adb_key", testAdbKey}, {"web", testWeb}, {"web_limits", testWebLimits}, {"hotkeys", testHotkeys}, {"tv_link", testTvLink}};
     const auto it = argc > 1 ? cases.find(argv[1]) : cases.end();
     if (it == cases.end()) {
         std::printf("usage: live_outputs_test discord|gzip|adb_key|web|tv_link\n");
