@@ -1,0 +1,21 @@
+Bu sürüm sizden gelen bildirimlerle hazırlandı. Teşekkürler!
+
+ÇEVİRİ ARTIK YARIDA KESİLMİYOR
+- Uzun oturumlarda 450-500 satır civarında çevirilerin bir anda durmasına yol açan hatayı düzelttik. Live artık oturum ne kadar uzun sürerse sürsün çevirmeye devam ediyor.
+
+DAHA İYİ VARSAYILANLAR
+- Altyazı kutusu seçtiğiniz alanın tam ortasında çıkıyor ve İngilizce altyazıyı örtüyor. Başka bir yere almak isterseniz oyunda F8'e basıp kutuyu sürükleyin.
+- Konsol modunda altyazı artık yayında (OBS, Discord) ve ekran görüntülerinde de görünüyor. PC modunda bu ayar kapalı başlar; açarsanız Live okumaya devam edebilsin diye kutu İngilizce satırın hemen üstüne çıkar.
+- Kısa satırlar en az 0,6 saniye ekranda kalıyor; daha uzun isterseniz Görünüm › Gelişmiş › En kısa gösterim.
+- Daha önce kendiniz değiştirdiğiniz ayarlar olduğu gibi kalır; Görünüm › Gelişmiş › Varsayılana dön hepsini bu hâle getirir.
+
+ALTYAZIYI ÖZELLEŞTİRİN (Makine 0.3.1 ile)
+- Bilgisayarınızdaki her yazı tipini seçebilir, kendi yazı tipi dosyanızı (.ttf, .otf) ekleyebilirsiniz.
+- Yazı kalınlığı, istediğiniz renk (hazır renkler ya da kendi renk kodunuz) ve bant rengi.
+- Altyazının beliriş şekli (yok, solma, kayma, büyüme) ve satırlar arası geçiş (yumuşak ya da anında).
+- Yeni altyazı çıkarken bir an önceki diyaloğun görünmesi ve kutudaki titreme giderildi.
+
+DESTEK
+- Live kendi kaydını artık bilgisayarınızda bir dosyada tutuyor; Makine'yi kapatıp açsanız da sorunun yaşandığı oturum kaybolmuyor. Ekibimiz kaydı istediğinde sorunu çok daha kolay bulabiliyor.
+
+Sorun yaşarsanız makineceviri.org/iletisim ya da Discord sunucumuzdan bize yazın. İyi oyunlar!
