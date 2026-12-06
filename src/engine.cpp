@@ -1420,8 +1420,13 @@ void Engine::signedIn(const json& profile)
         m_loginCode.clear();
         m_loginUrl.clear();
         m_loginMessage.clear();
-        if (profile.is_object() && profile.contains("translation_ready") && !flag(profile, "translation_ready"))
+        if (profile.is_object() && profile.contains("translation_ready") && !flag(profile, "translation_ready")) {
             m_notice = "Sunucuda çeviri anahtarı yok · yalnızca havuzdaki satırlar gelir";
+            m_noticeCode = "no_key";
+        } else if (m_noticeCode == "quota" || m_noticeCode == "no_key") {   // another account, or the key is back
+            m_notice.clear();
+            m_noticeCode.clear();
+        }
         saveSettings();
     }
     logLine(MAKINE_LOG_INFO, "Giriş: " + m_user);
@@ -2280,6 +2285,10 @@ std::pair<std::string, std::string> Engine::translatePart(int line, const std::s
             m_skipKeys.insert(poolKey);
             logLine(MAKINE_LOG_DEBUG, "Sunucu çöp saydı (" + str(res.data, "reason") + "): " + bare);
             break;
+        } else if (res.status == 429 && res.code() == "rate") {
+            // The Worker's per-minute brake, not the daily quota: this line is skipped quietly and the next ones go
+            // through once the minute is over. Shown as the quota warning, it told players their day was used up.
+            break;
         } else if (res.status == 429) {
             notice = "Günlük çeviri sınırı doldu — havuzdaki çeviriler gelmeye devam ediyor";
             noticeCode = "quota";
@@ -2337,7 +2346,11 @@ std::pair<std::string, std::string> Engine::translatePart(int line, const std::s
         if (translated.empty() && res.status != 422) ++m_failedParts;
         if (!translated.empty()) {
             ++m_byOrigin[str(res.data, "origin", "deepl")];
-            if (m_notice.find("yeniden deneniyor") != std::string::npos) {
+            // Any answer ends a retry notice; only a fresh DeepL call shows the limit and the key are back (a new
+            // UTC day, a raised limit). Without this a single 429 kept the quota warning up for the whole session.
+            const bool deepl = str(res.data, "origin", "deepl") == "deepl";
+            if (m_noticeCode == "offline" || m_noticeCode == "upstream"
+                || (deepl && (m_noticeCode == "quota" || m_noticeCode == "no_key"))) {
                 noticeChanged = "Uyarı kalktı: " + m_notice;
                 m_notice.clear();
                 m_noticeCode.clear();
