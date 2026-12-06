@@ -2285,6 +2285,10 @@ std::pair<std::string, std::string> Engine::translatePart(int line, const std::s
             m_skipKeys.insert(poolKey);
             logLine(MAKINE_LOG_DEBUG, "Sunucu çöp saydı (" + str(res.data, "reason") + "): " + bare);
             break;
+        } else if (res.status == 429 && res.code() == "rate") {
+            // The Worker's per-minute brake, not the daily quota: this line is skipped quietly and the next ones go
+            // through once the minute is over. Shown as the quota warning, it told players their day was used up.
+            break;
         } else if (res.status == 429) {
             notice = "Günlük çeviri sınırı doldu — havuzdaki çeviriler gelmeye devam ediyor";
             noticeCode = "quota";

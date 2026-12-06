@@ -2351,6 +2351,10 @@ class MakineGameLiveApp(tk.Tk):
                         self._skip_keys.add(key)
                         self._post(self.log, f'atla   sunucu çöp saydı ({e.data.get("reason", "")}): "{_short(text)}"')
                         break
+                    if e.status == 429 and e.code == "rate":
+                        # Sunucunun dakikalık freni, günlük sınır değil: satır sessizce atlanır, dakika dolunca sonrakiler gelir
+                        self._post(self.log, f'atla   dakikalık istek sınırı: "{_short(text)}"')
+                        break
                     if e.status == 429:
                         self._post(self._set_notice, "Günlük çeviri sınırı doldu — havuzdaki çeviriler gelmeye devam ediyor",
                                    "quota")
